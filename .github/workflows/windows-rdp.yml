@@ -1,4 +1,4 @@
-name: Windows RDP Session
+name: Windows RDP Session (Tailscale)
 
 on:
   workflow_dispatch:
@@ -15,17 +15,12 @@ jobs:
     timeout-minutes: 360
 
     steps:
-      - name: Validate required secrets
+      - name: Validate RDP_PASSWORD secret
         env:
           RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
-          NGROK_AUTHTOKEN: ${{ secrets.NGROK_AUTHTOKEN }}
         run: |
           if ([string]::IsNullOrWhiteSpace($env:RDP_PASSWORD)) {
-            Write-Error "Missing secret: RDP_PASSWORD. Add it under Settings -> Secrets and variables -> Actions."
-            exit 1
-          }
-          if ([string]::IsNullOrWhiteSpace($env:NGROK_AUTHTOKEN)) {
-            Write-Error "Missing secret: NGROK_AUTHTOKEN. Add it under Settings -> Secrets and variables -> Actions."
+            Write-Error "Missing secret: RDP_PASSWORD. Add a strong password under Settings -> Secrets and variables -> Actions."
             exit 1
           }
 
@@ -41,40 +36,73 @@ jobs:
           Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name 'fDenyTSConnections' -Value 0
           Enable-NetFirewallRule -DisplayGroup 'Remote Desktop'
 
-      - name: Start ngrok TCP tunnel for RDP (port 3389)
+      - name: Install and connect Tailscale
         env:
-          NGROK_AUTHTOKEN: ${{ secrets.NGROK_AUTHTOKEN }}
+          TS_AUTHKEY: ${{ secrets.TS_AUTHKEY }}
         run: |
-          choco install ngrok -y --no-progress
-          ngrok config add-authtoken $env:NGROK_AUTHTOKEN
-          Start-Process ngrok -ArgumentList 'tcp 3389 --log=stdout' -RedirectStandardOutput "$env:TEMP\ngrok.log" -NoNewWindow
+          choco install tailscale -y --no-progress
+          $env:PATH += ";$env:ProgramFiles\Tailscale"
+          Start-Service Tailscale -ErrorAction SilentlyContinue
 
-          $publicUrl = $null
-          for ($i = 0; $i -lt 15; $i++) {
-            Start-Sleep -Seconds 2
-            try {
-              $tunnels = Invoke-RestMethod -Uri 'http://127.0.0.1:4040/api/tunnels'
-              if ($tunnels.tunnels.Count -gt 0) {
-                $publicUrl = $tunnels.tunnels[0].public_url -replace '^tcp://', ''
+          if (-not [string]::IsNullOrWhiteSpace($env:TS_AUTHKEY)) {
+            tailscale up --authkey="$env:TS_AUTHKEY" --unattended
+          } else {
+            $logOut = "$env:TEMP\ts_out.log"
+            $logErr = "$env:TEMP\ts_err.log"
+            Start-Process tailscale -ArgumentList 'up --unattended' -RedirectStandardOutput $logOut -RedirectStandardError $logErr -NoNewWindow
+
+            $loginUrl = $null
+            for ($i = 0; $i -lt 30; $i++) {
+              Start-Sleep -Seconds 2
+              $combined = ""
+              if (Test-Path $logOut) { $combined += (Get-Content $logOut -Raw) }
+              if (Test-Path $logErr) { $combined += (Get-Content $logErr -Raw) }
+              if ($combined -match 'https://login\.tailscale\.com/\S+') {
+                $loginUrl = $Matches[0]
                 break
               }
-            } catch {}
+            }
+
+            if ($loginUrl) {
+              Write-Host "=========================================="
+              Write-Host "Tailscale Login URL: $loginUrl"
+              Write-Host "Open this URL in your browser to authorize this VM."
+              Write-Host "=========================================="
+              @"
+          ### Authorize Tailscale
+          Open this link to add the Windows runner to your tailnet:
+          $loginUrl
+          "@ | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+            } else {
+              Write-Error "Could not obtain Tailscale login URL."
+              exit 1
+            }
+
+            # Wait up to 10 minutes for interactive Tailscale login
+            $connected = $false
+            for ($i = 0; $i -lt 120; $i++) {
+              $ip = (tailscale ip -4 2>$null | Select-Object -First 1)
+              if ($ip -match '^\d+\.\d+\.\d+\.\d+$') {
+                $connected = $true
+                break
+              }
+              Start-Sleep -Seconds 5
+            }
+            if (-not $connected) {
+              Write-Error "Timed out waiting for Tailscale login."
+              exit 1
+            }
           }
 
-          if (-not $publicUrl) {
-            Write-Error "Failed to start ngrok tunnel. Check NGROK_AUTHTOKEN."
-            Get-Content "$env:TEMP\ngrok.log" -ErrorAction SilentlyContinue
-            exit 1
-          }
-
+          $tsIp = (tailscale ip -4 | Select-Object -First 1).Trim()
           Write-Host "=========================================="
-          Write-Host "RDP Address : $publicUrl"
-          Write-Host "Username    : runneradmin"
+          Write-Host "Tailscale RDP IP : $tsIp"
+          Write-Host "Username         : runneradmin"
           Write-Host "=========================================="
 
           @"
-          ### Windows RDP Session Ready
-          - **Computer:** ``$publicUrl``
+          ### Windows RDP Session Ready (Tailscale)
+          - **Computer:** ``$tsIp``
           - **Username:** ``runneradmin``
           - **Password:** *(your ``RDP_PASSWORD`` secret)*
 
